@@ -139,9 +139,7 @@
                     <div class="nav-icon-bg"><i data-lucide="check-square"></i></div>
                     <span>Tarefas</span>
                 </a>
-                <a href="#" class="nav-item" data-view="informativo">
-                    <i data-lucide="info"></i> <span>Mural / QTS</span>
-                </a>
+
                 <a href="#" class="nav-item admin-only" data-view="users" style="display:none">
                     <i data-lucide="users"></i> <span>Gerenciar Usuários</span>
                 </a>
@@ -390,41 +388,7 @@
                 </div>
             </div>
 
-            <!-- Informativo View -->
-            <div id="informativoView" class="view">
-                <div class="informativo-layout">
-                    <!-- Top: Notice Board -->
-                    <section class="notice-board">
-                        <div class="section-header-inline">
-                            <h2 class="section-title"><i data-lucide="pin"></i> Mural de Avisos</h2>
-                            <button class="btn btn-primary btn-sm" id="btnAddNotice">
-                                <i data-lucide="plus"></i> Novo Aviso
-                            </button>
-                        </div>
-                        <div class="notices-grid" id="noticesGrid">
-                            <!-- Notices will be injected here -->
-                        </div>
-                    </section>
 
-                    <!-- Bottom: Calendar -->
-                    <section class="calendar-section">
-                        <div class="calendar-header">
-                            <div class="calendar-nav">
-                                <button class="btn-icon" id="prevMonth"><i data-lucide="chevron-left"></i></button>
-                                <h2 id="calendarTitle">Maio 2026</h2>
-                                <button class="btn-icon" id="nextMonth"><i data-lucide="chevron-right"></i></button>
-                            </div>
-                            <button class="btn btn-outline btn-sm" id="btnToday">Hoje</button>
-                        </div>
-                        <div class="calendar-container">
-                            <div class="calendar-weekdays">
-                                <div>Dom</div><div>Seg</div><div>Ter</div><div>Qua</div><div>Qui</div><div>Sex</div><div>Sáb</div>
-                            </div>
-                            <div class="calendar-grid" id="calendarGrid"></div>
-                        </div>
-                    </section>
-                </div>
-            </div>
             <!-- View: Usuários (Admin Only) -->
             <div id="usersView" class="view">
                 <div class="glass-bg" style="padding:24px; border-radius:var(--radius-lg)">
@@ -725,43 +689,7 @@
         </div>
     </div>
 
-    <!-- Calendar Day Modal -->
-    <div class="modal-overlay" id="calendarDayModal">
-        <div class="modal-content" style="max-width:450px">
-            <div class="modal-header">
-                <h2 id="calModalTitle">Detalhes do Dia</h2>
-                <button class="close-btn" data-modal="calendarDayModal"><i data-lucide="x"></i></button>
-            </div>
-            <div style="padding:20px;">
-                <div id="dayEventsList" style="margin-bottom:20px; max-height:200px; overflow-y:auto; display:flex; flex-direction:column; gap:8px;">
-                    <!-- Events will be listed here -->
-                </div>
-                <div class="form-group">
-                    <label>Título do Evento</label>
-                    <input type="text" id="newCalEventTitle" placeholder="Ex: Formatura Geral, Prazos...">
-                </div>
-                <div class="form-group" style="margin-top:12px;">
-                    <label>Descrição Detalhada</label>
-                    <textarea id="newCalEventDesc" rows="3" placeholder="Maiores informações sobre o evento..." style="font-size: 13px;"></textarea>
-                </div>
-                <div class="form-group" style="margin-top:12px;">
-                    <label>Categoria</label>
-                    <select id="newCalEventCategory">
-                        <option value="info">📌 Informação</option>
-                        <option value="instrucao">⚔️ Instrução</option>
-                        <option value="formatura">🎖️ Formatura / Cerimonial</option>
-                        <option value="prazo">⚠️ Prazo / Administrativo</option>
-                        <option value="outro">📁 Outro</option>
-                    </select>
-                </div>
-            </div>
-            <div class="modal-footer">
-                <input type="hidden" id="calModalDate">
-                <button type="button" class="btn btn-outline" data-modal="calendarDayModal">Fechar</button>
-                <button type="button" class="btn btn-primary" id="btnSaveCalEvent">Adicionar</button>
-            </div>
-        </div>
-    </div>
+
 
     <!-- Mission Modal -->
     <div class="modal-overlay" id="missionModal">

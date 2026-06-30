@@ -314,7 +314,7 @@ function saveState() {
 
 
 // === VIEWS ===
-const VIEWS = ['dashboard','escala','personnel','profile','tasks','informativo','users'];
+const VIEWS = ['dashboard','escala','personnel','profile','tasks','users'];
 
 function showView(name) {
     if (name === 'users' && !hasPermission('isAdmin')) {
@@ -329,8 +329,7 @@ function showView(name) {
     document.getElementById(name+'View').classList.add('active');
     const titles = {
         dashboard: '', escala: 'Destinos',
-        personnel: 'Efetivo da SU', profile: 'Ficha Individual', tasks: 'Gestão de Tarefas',
-        informativo: 'Avisos e QTS'
+        personnel: 'Efetivo da SU', profile: 'Ficha Individual', tasks: 'Gestão de Tarefas'
     };
     document.getElementById('pageTitle').textContent = titles[name] || '';
 
@@ -338,7 +337,6 @@ function showView(name) {
     if (name === 'escala')      { renderEscala(); renderMissions(); renderServiceRosters(); }
     if (name === 'personnel')   renderPersonnelList();
     if (name === 'tasks')       { updateAssigneeSelects(); renderTasks(); }
-    if (name === 'informativo') renderInformativo();
     if (name === 'users')       renderUsers();
 }
 
@@ -397,7 +395,6 @@ document.addEventListener('DOMContentLoaded', () => {
     renderPersonnelList();
     renderTasks();
     renderEscala();
-    renderInformativo();
     renderMissions();
     renderServiceRosters();
     // setupQuickSearch();
@@ -2262,182 +2259,7 @@ function selectSearchResult(id) {
     viewProfile(id);
 }
 
-// === INFORMATIVO (Mural e Calendário) ===
-let currentCalDate = new Date();
 
-function renderInformativo() {
-    renderNotices();
-    renderCalendar();
-    setupInformativoEvents();
-}
-
-function renderNotices() {
-    const grid = document.getElementById('noticesGrid');
-    if (!grid) return;
-
-    if (state.notices.length === 0) {
-        grid.innerHTML = '<p style="grid-column:1/-1;color:var(--text-secondary);text-align:center;padding:20px;">Nenhum aviso no mural.</p>';
-        return;
-    }
-
-    grid.innerHTML = state.notices.sort((a,b) => new Date(b.date) - new Date(a.date)).map(n => `
-        <div class="notice-card">
-            <button class="icon-btn delete" onclick="deleteNotice('${n.id}')" style="position:absolute;top:8px;right:8px">
-                <i data-lucide="trash-2" style="width:14px;height:14px"></i>
-            </button>
-            <h4>${n.title}</h4>
-            <p>${n.content}</p>
-            <span class="notice-date">${new Date(n.date).toLocaleDateString('pt-BR')}</span>
-        </div>
-    `).join('');
-    lucide.createIcons();
-}
-
-function renderCalendar() {
-    const grid = document.getElementById('calendarGrid');
-    const title = document.getElementById('calendarTitle');
-    if (!grid || !title) return;
-
-    const year = currentCalDate.getFullYear();
-    const month = currentCalDate.getMonth();
-    const monthName = new Intl.DateTimeFormat('pt-BR', { month: 'long' }).format(currentCalDate);
-    title.textContent = `${monthName.charAt(0).toUpperCase() + monthName.slice(1)} ${year}`;
-
-    const firstDay = new Date(year, month, 1).getDay();
-    const lastDate = new Date(year, month + 1, 0).getDate();
-    const lastDayPrevMonth = new Date(year, month, 0).getDate();
-
-    let html = '';
-
-    // Dias do mês anterior
-    for (let i = firstDay; i > 0; i--) {
-        html += `<div class="calendar-day other-month"><span class="day-number">${lastDayPrevMonth - i + 1}</span></div>`;
-    }
-
-    // Dias do mês atual
-    const today = new Date();
-    for (let d = 1; d <= lastDate; d++) {
-        const isToday = today.getDate() === d && today.getMonth() === month && today.getFullYear() === year;
-        const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-        const dayEvents = state.calendarEvents.filter(e => e.date === dateStr);
-
-        html += `
-            <div class="calendar-day ${isToday ? 'today' : ''}" onclick="openDayDetails('${dateStr}')">
-                <span class="day-number">${d}</span>
-                <div class="day-events">
-                    ${dayEvents.map(e => {
-                        const catColor = {
-                            'info': '#3b82f6',
-                            'instrucao': '#10b981',
-                            'formatura': '#f59e0b',
-                            'prazo': '#ef4444',
-                            'outro': '#64748b'
-                        }[e.category || 'info'];
-                        return `<div class="event-item" title="${e.description || e.title}" style="border-left: 3px solid ${catColor}">${e.title}</div>`;
-                    }).join('')}
-                </div>
-            </div>`;
-    }
-
-    grid.innerHTML = html;
-}
-
-function setupInformativoEvents() {
-    const btnAdd = document.getElementById('btnAddNotice');
-    if (btnAdd && !btnAdd.onclick) {
-        btnAdd.onclick = () => {
-            const title = prompt('Título do Aviso:');
-            const content = prompt('Conteúdo:');
-            if (title && content) {
-                state.notices.push({
-                    id: Date.now().toString(),
-                    title,
-                    content,
-                    date: new Date().toISOString()
-                });
-                saveState();
-                renderNotices();
-            }
-        };
-    }
-
-    const prev = document.getElementById('prevMonth');
-    const next = document.getElementById('nextMonth');
-    const today = document.getElementById('btnToday');
-
-    if (prev && !prev.onclick) prev.onclick = () => { currentCalDate.setMonth(currentCalDate.getMonth() - 1); renderCalendar(); };
-    if (next && !next.onclick) next.onclick = () => { currentCalDate.setMonth(currentCalDate.getMonth() + 1); renderCalendar(); };
-    if (today && !today.onclick) today.onclick = () => { currentCalDate = new Date(); renderCalendar(); };
-}
-
-function deleteNotice(id) {
-    if (confirm('Excluir este aviso?')) {
-        state.notices = state.notices.filter(n => n.id !== id);
-        saveState();
-        renderNotices();
-    }
-}
-
-function addEventPrompt(dateStr) {
-    // Mantendo por compatibilidade se necessário, mas redirecionando
-    openDayDetails(dateStr);
-}
-
-function openDayDetails(dateStr) {
-    const title = document.getElementById('calModalTitle');
-    const list = document.getElementById('dayEventsList');
-    const input = document.getElementById('newCalEventTitle');
-    const hiddenDate = document.getElementById('calModalDate');
-    
-    const dateObj = new Date(dateStr + 'T12:00:00');
-    title.textContent = dateObj.toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
-    hiddenDate.value = dateStr;
-    input.value = '';
-    
-    renderDayEventsList(dateStr);
-    openModal('calendarDayModal');
-}
-
-function renderDayEventsList(dateStr) {
-    const list = document.getElementById('dayEventsList');
-    const dayEvents = state.calendarEvents.filter(e => e.date === dateStr);
-    
-    if (dayEvents.length === 0) {
-        list.innerHTML = '<p style="color:var(--text-secondary);font-size:13px">Nenhum evento para este dia.</p>';
-        return;
-    }
-    
-    list.innerHTML = dayEvents.map(e => {
-        const catLabel = {
-            'info': 'Informação',
-            'instrucao': 'Instrução',
-            'formatura': 'Formatura',
-            'prazo': 'Prazo',
-            'outro': 'Outro'
-        }[e.category || 'info'];
-        
-        return `
-            <div style="background:var(--bg-tertiary);padding:12px;border-radius:8px;font-size:13px;border:1px solid var(--border-color);">
-                <div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:6px;">
-                    <strong style="color:var(--text-primary)">${e.title}</strong>
-                    <button class="icon-btn delete" onclick="deleteCalendarEvent('${e.id}', '${dateStr}')">
-                        <i data-lucide="trash-2" style="width:14px;height:14px"></i>
-                    </button>
-                </div>
-                <div style="font-size:11px;color:var(--text-secondary);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px;">${catLabel}</div>
-                ${e.description ? `<p style="margin:0;color:var(--text-secondary);font-size:12px;white-space:pre-wrap;">${e.description}</p>` : ''}
-            </div>
-        `;
-    }).join('');
-    lucide.createIcons();
-}
-
-function deleteCalendarEvent(id, dateStr) {
-    state.calendarEvents = state.calendarEvents.filter(e => e.id !== id);
-    saveState();
-    renderCalendar();
-    renderDayEventsList(dateStr);
-}
 
 // === TABS ===
 function setupTabs() {
@@ -3460,40 +3282,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setupServiceForm();
     setupTabs();
     
-    const btnSaveCal = document.getElementById('btnSaveCalEvent');
-    if (btnSaveCal) {
-        btnSaveCal.addEventListener('click', () => {
-            const dateStr = document.getElementById('calModalDate').value;
-            const titleEl = document.getElementById('newCalEventTitle');
-            const descEl = document.getElementById('newCalEventDesc');
-            const catEl = document.getElementById('newCalEventCategory');
-            
-            const title = titleEl ? titleEl.value.trim() : '';
-            const description = descEl ? descEl.value.trim() : '';
-            const category = catEl ? catEl.value : 'info';
-            
-            if (title) {
-                state.calendarEvents.push({
-                    id: Date.now().toString(),
-                    date: dateStr,
-                    title,
-                    description,
-                    category
-                });
-                
-                saveState();
-                renderCalendar();
-                renderDayEventsList(dateStr);
-                
-                if (titleEl) titleEl.value = '';
-                if (descEl) descEl.value = '';
-                if (catEl) catEl.value = 'info';
-                closeModal('calendarModal');
-            } else {
-                alert("Por favor, insira um título para o evento.");
-            }
-        });
-    }
+
 });
 
 function formatDateBR(dateStr) {
