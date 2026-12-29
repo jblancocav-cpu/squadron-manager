@@ -111,6 +111,13 @@ let expandedSections = new Set();
 
 let _isSaving = false;
 let _isInitialLoad = true;
+let _dataLoaded = false; // só vira true quando os dados da nuvem chegam; antes disso nada pode ser salvo
+let userRef = null;
+
+function setLoadingOverlay(visible) {
+    const el = document.getElementById('loadingOverlay');
+    if (el) el.style.display = visible ? 'flex' : 'none';
+}
 
 // === AUTH LOGIC ===
 auth.onAuthStateChanged(user => {
@@ -118,7 +125,9 @@ auth.onAuthStateChanged(user => {
     if (user) {
         currentUser = user;
         // Buscar papel do usuário
-        db.ref('users/' + user.uid).on('value', snap => {
+        if (userRef) userRef.off();
+        userRef = db.ref('users/' + user.uid);
+        userRef.on('value', snap => {
             const userData = snap.val();
             const emailNormal = (user.email || "").toLowerCase();
             
@@ -148,8 +157,8 @@ auth.onAuthStateChanged(user => {
             }
 
             overlay.style.display = 'none';
-            const loadingOverlay = document.getElementById('loadingOverlay');
-            if (loadingOverlay) loadingOverlay.style.display = 'none';
+            // Mantém a tela bloqueada até os dados chegarem da nuvem
+            setLoadingOverlay(!_dataLoaded);
             
             // Mostrar itens de admin se for admin
             document.querySelectorAll('.admin-only').forEach(el => {
@@ -175,14 +184,27 @@ auth.onAuthStateChanged(user => {
         currentUser = null;
         userRole = 'reader';
         overlay.style.display = 'flex';
-        const loadingOverlay = document.getElementById('loadingOverlay');
-        if (loadingOverlay) loadingOverlay.style.display = 'none';
-        // Limpar listeners se necessário
+        userPermissions = {};
+        setLoadingOverlay(false);
+        // Encerrar a sincronização para que o próximo login comece do zero
+        if (userRef) { userRef.off(); userRef = null; }
         dbRef.off();
+        dbListenerActive = false;
+        _dataLoaded = false;
+        Object.keys(state).forEach(k => { state[k] = k === 'users' ? {} : []; });
     }
 });
 
 let dbListenerActive = false;
+
+// O Firebase não guarda listas vazias: elas voltam como undefined
+function normalizeRosters(rosters) {
+    return (rosters || []).map(r => ({
+        ...r,
+        assignments: r.assignments || [],
+        otherActivities: (r.otherActivities || []).map(a => ({ ...a, personnelIds: a.personnelIds || [] }))
+    }));
+}
 
 function initAppSync() {
     if (dbListenerActive) {
@@ -195,6 +217,8 @@ function initAppSync() {
 
     dbRef.on('value', (snapshot) => {
         const data = snapshot.val();
+        _dataLoaded = true;
+        setLoadingOverlay(false);
         
         if (data) {
             console.log("Dados recebidos do Firebase.");
@@ -205,7 +229,7 @@ function initAppSync() {
             state.notices = data.notices || [];
             state.calendarEvents = data.calendarEvents || [];
             state.missions = data.missions || [];
-            state.serviceRosters = data.serviceRosters || [];
+            state.serviceRosters = normalizeRosters(data.serviceRosters);
 
             // Atualiza a tela se os dados vieram da nuvem (e não de um save local nosso)
             if (!_isSaving) {
@@ -218,6 +242,12 @@ function initAppSync() {
             }
         }
         _isInitialLoad = false;
+    }, (err) => {
+        console.error("Erro ao ler dados do Firebase:", err);
+        dbListenerActive = false;
+        _dataLoaded = false;
+        setLoadingOverlay(false);
+        if (currentUser) alert("ERRO AO CARREGAR DADOS: " + err.message + "\nNada será salvo até recarregar a página.");
     });
 }
 
@@ -288,6 +318,13 @@ function saveState() {
     // Se não tiver nenhuma permissão, é um leitor puro, não salva estado global
     if (!hasPermission('isAdmin') && !Object.values(userPermissions).some(v => v)) {
         console.warn("Sem permissão para salvar no Firebase.");
+        return;
+    }
+
+    // Salvar regrava tudo: sem os dados da nuvem, apagaria o que já existe lá
+    if (!_dataLoaded) {
+        console.warn("Salvamento bloqueado: dados da nuvem ainda não carregados.");
+        alert("Os dados ainda não foram carregados da nuvem. A alteração NÃO foi salva. Recarregue a página e tente de novo.");
         return;
     }
 
@@ -3279,10 +3316,6 @@ function deleteServiceRoster(id) {
 // Inicializar formulários e eventos
 document.addEventListener('DOMContentLoaded', () => {
     setupMissionForm();
-    setupServiceForm();
-    setupTabs();
-    
-
 });
 
 function formatDateBR(dateStr) {
