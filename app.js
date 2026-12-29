@@ -62,9 +62,56 @@ let currentUser = null;
 let userRole = 'reader'; // mantido para compatibilidade
 let userPermissions = {};
 
+// Todo texto digitado por usuários deve passar por aqui antes de entrar em innerHTML
+function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, c => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+}
+// Argumento de texto (já com aspas) para uso dentro de onclick="..."
+function jsArg(value) { return esc(JSON.stringify(String(value ?? ''))); }
+
 function hasPermission(action) {
     if (userPermissions.isAdmin) return true;
     return !!userPermissions[action];
+}
+
+// Checa se o usuário tem ao menos uma das permissões; avisa quando não tem
+function requirePermission(...actions) {
+    if (actions.some(hasPermission)) return true;
+    alert('Você não tem permissão para esta ação.');
+    return false;
+}
+
+function requireAuthorRule(item) {
+    if (checkAuthorRule(item)) return true;
+    alert('Este registro foi criado pelo Admin e só ele pode alterá-lo.');
+    return false;
+}
+
+// Quem pode gravar cada parte dos dados. Manter igual ao database.rules.json
+const WRITE_PERMISSIONS = {
+    personnel:      ['managePersonnel', 'deletePersonnel', 'manageRoster'],
+    statusHistory:  ['managePersonnel', 'deletePersonnel', 'manageRoster'],
+    missions:       ['manageRoster'],
+    serviceRosters: ['manageRoster'],
+    tasks:          ['manageTasks', 'deletePersonnel'],
+    occurrences:    ['addOccurrences', 'deletePersonnel'],
+    notices:        ['isAdmin'],
+    calendarEvents: ['isAdmin']
+};
+
+function canViewOccurrence(o) {
+    if (hasPermission('viewRestricted')) return true;
+    // Sem permissão especial, só vê Cb/Sd e nada registrado pelo Admin
+    const m = state.personnel.find(p => p.id === o.militarId);
+    return !!m && (m.rank === 'Cb' || m.rank === 'Sd') && o.createdByRole !== 'admin';
+}
+
+function applyPermissionVisibility() {
+    document.querySelectorAll('[data-perm]').forEach(el => {
+        el.style.display = hasPermission(el.dataset.perm) ? '' : 'none';
+    });
 }
 
 function checkAuthorRule(item) {
@@ -111,6 +158,14 @@ let expandedSections = new Set();
 
 let _isSaving = false;
 let _isInitialLoad = true;
+let _synced = {}; // última versão de cada parte recebida da nuvem
+let _dataLoaded = false; // só vira true quando os dados da nuvem chegam; antes disso nada pode ser salvo
+let userRef = null;
+
+function setLoadingOverlay(visible) {
+    const el = document.getElementById('loadingOverlay');
+    if (el) el.style.display = visible ? 'flex' : 'none';
+}
 
 // === AUTH LOGIC ===
 auth.onAuthStateChanged(user => {
@@ -118,14 +173,16 @@ auth.onAuthStateChanged(user => {
     if (user) {
         currentUser = user;
         // Buscar papel do usuário
-        db.ref('users/' + user.uid).on('value', snap => {
+        if (userRef) userRef.off();
+        userRef = db.ref('users/' + user.uid);
+        userRef.on('value', snap => {
             const userData = snap.val();
             const emailNormal = (user.email || "").toLowerCase();
             
             if (emailNormal === ADMIN_EMAIL.toLowerCase()) {
                 userRole = 'admin';
             } else {
-                userRole = userData ? userData.role : 'reader';
+                userRole = userData ? (userData.role || 'reader') : 'pending';
             }
             
             // Se for o e-mail do Admin, SEMPRE garante papel admin no DB
@@ -141,15 +198,27 @@ auth.onAuthStateChanged(user => {
             }
 
             // Carregar permissões (ou usar legado)
-            if (userData && userData.permissions) {
+            if (emailNormal === ADMIN_EMAIL.toLowerCase()) {
+                userPermissions = { isAdmin: true };
+            } else if (userData && userData.permissions) {
                 userPermissions = userData.permissions;
             } else {
                 userPermissions = getLegacyPermissions(userRole);
             }
 
             overlay.style.display = 'none';
-            const loadingOverlay = document.getElementById('loadingOverlay');
-            if (loadingOverlay) loadingOverlay.style.display = 'none';
+
+            // Cadastro novo ou removido: sem acesso até o Admin liberar
+            const approved = userRole !== 'pending' || hasPermission('isAdmin');
+            document.getElementById('pendingOverlay').style.display = approved ? 'none' : 'flex';
+            if (!approved) {
+                stopAppSync();
+                setLoadingOverlay(false);
+                return;
+            }
+
+            // Mantém a tela bloqueada até os dados chegarem da nuvem
+            setLoadingOverlay(!_dataLoaded);
             
             // Mostrar itens de admin se for admin
             document.querySelectorAll('.admin-only').forEach(el => {
@@ -161,6 +230,8 @@ auth.onAuthStateChanged(user => {
                 el.style.display = hasPermission('viewTasks') ? (isNav ? 'flex' : 'block') : 'none';
             });
 
+            applyPermissionVisibility();
+
             if (_isInitialLoad) {
                 if (userRole === 'admin') {
                     alert("Cacique detectado! Acesso Total liberado.");
@@ -169,20 +240,45 @@ auth.onAuthStateChanged(user => {
                 }
             }
 
+            if (_dataLoaded) refreshActiveView(); // permissões mudaram com o sistema aberto
             initAppSync();
         });
     } else {
         currentUser = null;
         userRole = 'reader';
         overlay.style.display = 'flex';
-        const loadingOverlay = document.getElementById('loadingOverlay');
-        if (loadingOverlay) loadingOverlay.style.display = 'none';
-        // Limpar listeners se necessário
-        dbRef.off();
+        userPermissions = {};
+        setLoadingOverlay(false);
+        // Encerrar a sincronização para que o próximo login comece do zero
+        if (userRef) { userRef.off(); userRef = null; }
+        document.getElementById('pendingOverlay').style.display = 'none';
+        stopAppSync();
     }
 });
 
+function stopAppSync() {
+    dbRef.off();
+    dbListenerActive = false;
+    _dataLoaded = false;
+    _synced = {};
+    Object.keys(state).forEach(k => { state[k] = k === 'users' ? {} : []; });
+}
+
+function refreshActiveView() {
+    const activeView = document.querySelector('.view.active') || { id: 'dashboardView' };
+    showView(activeView.id.replace('View', ''));
+}
+
 let dbListenerActive = false;
+
+// O Firebase não guarda listas vazias: elas voltam como undefined
+function normalizeRosters(rosters) {
+    return (rosters || []).map(r => ({
+        ...r,
+        assignments: r.assignments || [],
+        otherActivities: (r.otherActivities || []).map(a => ({ ...a, personnelIds: a.personnelIds || [] }))
+    }));
+}
 
 function initAppSync() {
     if (dbListenerActive) {
@@ -195,6 +291,8 @@ function initAppSync() {
 
     dbRef.on('value', (snapshot) => {
         const data = snapshot.val();
+        _dataLoaded = true;
+        setLoadingOverlay(false);
         
         if (data) {
             console.log("Dados recebidos do Firebase.");
@@ -205,19 +303,24 @@ function initAppSync() {
             state.notices = data.notices || [];
             state.calendarEvents = data.calendarEvents || [];
             state.missions = data.missions || [];
-            state.serviceRosters = data.serviceRosters || [];
+            state.serviceRosters = normalizeRosters(data.serviceRosters);
+
+            Object.keys(WRITE_PERMISSIONS).forEach(k => { _synced[k] = JSON.stringify(state[k]); });
 
             // Atualiza a tela se os dados vieram da nuvem (e não de um save local nosso)
             if (!_isSaving) {
-                const activeView = document.querySelector('.view.active') || { id: 'dashboardView' };
-                const id = activeView.id.replace('View', '');
-                console.log("Renderizando view após atualização remota:", id);
-                showView(id);
+                refreshActiveView();
             } else {
                 console.log("Ignorando renderização: salvamento local em curso.");
             }
         }
         _isInitialLoad = false;
+    }, (err) => {
+        console.error("Erro ao ler dados do Firebase:", err);
+        dbListenerActive = false;
+        _dataLoaded = false;
+        setLoadingOverlay(false);
+        if (currentUser) alert("ERRO AO CARREGAR DADOS: " + err.message + "\nNada será salvo até recarregar a página.");
     });
 }
 
@@ -258,7 +361,7 @@ document.getElementById('registerForm').addEventListener('submit', e => {
         return db.ref('users/' + cred.user.uid).set({
             name: name,
             email: email,
-            role: 'reader' // Todos começam como leitor
+            role: 'pending' // Sem acesso até o Admin liberar em Gerenciar Usuários
         });
     }).then(() => {
         alert("Solicitação enviada! Aguarde o Admin liberar seu acesso.");
@@ -291,23 +394,30 @@ function saveState() {
         return;
     }
 
+    // Sem os dados da nuvem, salvar apagaria o que já existe lá
+    if (!_dataLoaded) {
+        console.warn("Salvamento bloqueado: dados da nuvem ainda não carregados.");
+        alert("Os dados ainda não foram carregados da nuvem. A alteração NÃO foi salva. Recarregue a página e tente de novo.");
+        return;
+    }
+
+    // Envia só as partes alteradas que este usuário pode gravar
+    const changes = {};
+    Object.keys(WRITE_PERMISSIONS).forEach(k => {
+        const changed = JSON.stringify(state[k]) !== (_synced[k] || '[]');
+        if (changed && WRITE_PERMISSIONS[k].some(hasPermission)) changes[k] = state[k];
+    });
+    if (Object.keys(changes).length === 0) return;
+
     // Nuvem
     _isSaving = true;
-    dbRef.set({
-        personnel: state.personnel,
-        tasks: state.tasks,
-        occurrences: state.occurrences,
-        statusHistory: state.statusHistory,
-        notices: state.notices,
-        calendarEvents: state.calendarEvents,
-        missions: state.missions,
-        serviceRosters: state.serviceRosters
-    }).then(() => {
+    dbRef.update(changes).then(() => {
         _isSaving = false;
         console.log("Estado salvo com sucesso no Firebase.");
     }).catch(err => {
         console.error("Erro no Firebase:", err);
         _isSaving = false;
+        refreshActiveView();
         alert("ERRO AO SALVAR NA NUVEM: " + err.message + "\nSuas alterações podem ser perdidas ao atualizar.");
     });
 }
@@ -476,7 +586,7 @@ function setupModals() {
         btnImport.addEventListener('click', () => fileInput.click());
         fileInput.addEventListener('change', (e) => {
             const file = e.target.files[0];
-            if (!file) return;
+            if (!file || !requirePermission('isAdmin')) return;
             const reader = new FileReader();
             reader.onload = (ev) => {
                 try {
@@ -513,6 +623,7 @@ function setupModals() {
     }
 
     document.getElementById('btnExportJson').addEventListener('click', () => {
+        if (!requirePermission('isAdmin')) return;
         const dataStr = JSON.stringify(state, null, 4);
         const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
         const exportFileDefaultName = `squadron_backup_${new Date().toISOString().split('T')[0]}.json`;
@@ -741,7 +852,7 @@ function updateCharts() {
     const occPeriod = document.getElementById('occPeriodFilter')?.value || '30';
     const nowTime = new Date();
     
-    const filteredOccs = state.occurrences.filter(o => {
+    const filteredOccs = state.occurrences.filter(canViewOccurrence).filter(o => {
         if (occPeriod === 'all') return true;
         const occDate = new Date(o.date + 'T12:00:00');
         const diffDays = (nowTime - occDate) / (1000 * 60 * 60 * 24);
@@ -893,12 +1004,12 @@ function renderDashboard() {
             let mRows = '';
             inMission.forEach(m => {
                 const initials = (m.warName||'?').substring(0,2).toUpperCase();
-                const avatarHtml = m.photo ? `<img src="${m.photo}" class="escala-avatar-img">` : `<div class="escala-avatar">${initials}</div>`;
-                mRows += `<tr onclick="viewProfile('${m.id}')" style="cursor:pointer" onmouseover="this.style.background='var(--bg-tertiary)'" onmouseout="this.style.background='transparent'">
-                    <td><div style="display:flex;align-items:center;gap:10px">${avatarHtml}<strong>${m.rank} ${m.warName}</strong></div></td>
-                    <td>${m.section}</td>
+                const avatarHtml = m.photo ? `<img src="${esc(m.photo)}" class="escala-avatar-img">` : `<div class="escala-avatar">${esc(initials)}</div>`;
+                mRows += `<tr onclick="viewProfile(${jsArg(m.id)})" style="cursor:pointer" onmouseover="this.style.background='var(--bg-tertiary)'" onmouseout="this.style.background='transparent'">
+                    <td><div style="display:flex;align-items:center;gap:10px">${avatarHtml}<strong>${esc(m.rank)} ${esc(m.warName)}</strong></div></td>
+                    <td>${esc(m.section)}</td>
                     <td><span class="status-badge" style="color:#3b82f6;background:rgba(59,130,246,.12)">Em Missão</span></td>
-                    <td>${m.statusReason || '-'}</td>
+                    <td>${esc(m.statusReason || '-')}</td>
                     <td>${formatDateBR(m.statusReturnDate)}</td>
                 </tr>`;
             });
@@ -945,14 +1056,14 @@ function renderDashboard() {
             }
             const initials = (m.warName||'?').substring(0,2).toUpperCase();
             const avatarHtml = m.photo
-                ? `<img src="${m.photo}" class="escala-avatar-img" alt="">`
-                : `<div class="escala-avatar">${initials}</div>`;
+                ? `<img src="${esc(m.photo)}" class="escala-avatar-img" alt="">`
+                : `<div class="escala-avatar">${esc(initials)}</div>`;
             rows += `
-            <tr onclick="viewProfile('${m.id}')" style="cursor:pointer" onmouseover="this.style.background='var(--bg-tertiary)'" onmouseout="this.style.background='transparent'">
-                <td><div style="display:flex;align-items:center;gap:10px">${avatarHtml}<strong>${m.rank} ${m.warName}</strong></div></td>
-                <td>${m.section}</td>
+            <tr onclick="viewProfile(${jsArg(m.id)})" style="cursor:pointer" onmouseover="this.style.background='var(--bg-tertiary)'" onmouseout="this.style.background='transparent'">
+                <td><div style="display:flex;align-items:center;gap:10px">${avatarHtml}<strong>${esc(m.rank)} ${esc(m.warName)}</strong></div></td>
+                <td>${esc(m.section)}</td>
                 <td><span class="status-badge" style="color:${cfg.color};background:${cfg.bg}">${cfg.label}</span></td>
-                <td>${m.statusReason || '-'}</td>
+                <td>${esc(m.statusReason || '-')}</td>
                 <td>${formatDateBR(m.statusStartDate) || '-'}</td>
                 <td style="${returnStyle}">${returnStr}${until !== null ? ` <small style="color:var(--text-secondary)">(${until}d)</small>` : ''}</td>
             </tr>`;
@@ -1003,13 +1114,13 @@ function renderBirthdayList() {
         const isToday = day === today.getDate();
         
         return `
-            <div class="glass-bg" style="padding:16px; border-radius:var(--radius-md); border:1px solid ${isToday ? 'var(--accent-color)' : 'var(--border-color)'}; display:flex; align-items:center; gap:12px; cursor:pointer; transition:var(--transition-base);" onclick="viewProfile('${m.id}')">
+            <div class="glass-bg" style="padding:16px; border-radius:var(--radius-md); border:1px solid ${isToday ? 'var(--accent-color)' : 'var(--border-color)'}; display:flex; align-items:center; gap:12px; cursor:pointer; transition:var(--transition-base);" onclick="viewProfile(${jsArg(m.id)})">
                 <div style="background:${isToday ? 'var(--accent-color)' : 'var(--bg-tertiary)'}; color:${isToday ? 'white' : 'var(--accent-color)'}; width:40px; height:40px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-weight:800; font-size:16px;">
                     ${day}
                 </div>
                 <div style="flex:1">
-                    <div style="font-weight:700; color:var(--text-primary); font-size:14px;">${m.rank} ${m.warName}</div>
-                    <div style="font-size:11px; color:var(--text-secondary);">${m.section}</div>
+                    <div style="font-weight:700; color:var(--text-primary); font-size:14px;">${esc(m.rank)} ${esc(m.warName)}</div>
+                    <div style="font-size:11px; color:var(--text-secondary);">${esc(m.section)}</div>
                 </div>
                 ${isToday ? '<span>🎂</span>' : ''}
             </div>
@@ -1047,8 +1158,8 @@ function showTaskDetailsModal(type) {
             }).join(', ');
 
             div.innerHTML = `
-                <div style="font-weight:600; font-size:14px; color:var(--text-primary)">${t.title}</div>
-                <div style="font-size:12px; color:var(--text-secondary)">Responsável: ${assigneeNames || 'Não atribuído'}</div>
+                <div style="font-weight:600; font-size:14px; color:var(--text-primary)">${esc(t.title)}</div>
+                <div style="font-size:12px; color:var(--text-secondary)">Responsável: ${esc(assigneeNames || 'Não atribuído')}</div>
                 <div style="font-size:12px; color:${type === 'vencida' ? '#ef4444' : 'var(--text-secondary)'}">Prazo: ${t.deadline ? formatDateBR(t.deadline) : 'Sem prazo'}</div>
             `;
             bodyEl.appendChild(div);
@@ -1084,10 +1195,10 @@ function showOccurrenceDetailsModal(type, list) {
 
             div.innerHTML = `
                 <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <div style="font-weight:600; font-size:14px; color:var(--text-primary)">${m ? `${m.rank} ${m.warName}` : 'Desconhecido'}</div>
+                    <div style="font-weight:600; font-size:14px; color:var(--text-primary)">${m ? `${esc(m.rank)} ${esc(m.warName)}` : 'Desconhecido'}</div>
                     <div style="font-size:11px; color:var(--text-secondary)">${new Date(o.date+'T12:00:00').toLocaleDateString('pt-BR')}</div>
                 </div>
-                <div style="font-size:13px; color:var(--text-secondary); white-space:pre-wrap;">${o.description}</div>
+                <div style="font-size:13px; color:var(--text-secondary); white-space:pre-wrap;">${esc(o.description)}</div>
             `;
             bodyEl.appendChild(div);
         });
@@ -1131,21 +1242,21 @@ function renderBirthdayList() {
 
         const initials = (m.warName||'?').substring(0,2).toUpperCase();
         const avatarHtml = m.photo
-            ? `<img src="${m.photo}" style="width:32px; height:32px; border-radius:50%; object-fit:cover; border: 1px solid var(--border-color);">`
-            : `<div style="width:32px; height:32px; border-radius:50%; background:var(--bg-tertiary); display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold;">${initials}</div>`;
+            ? `<img src="${esc(m.photo)}" style="width:32px; height:32px; border-radius:50%; object-fit:cover; border: 1px solid var(--border-color);">`
+            : `<div style="width:32px; height:32px; border-radius:50%; background:var(--bg-tertiary); display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold;">${esc(initials)}</div>`;
 
         return `
-            <div style="background:${cardBg}; border:${cardBorder}; padding:12px; border-radius:12px; display:flex; align-items:center; gap:12px; transition: transform 0.2s; cursor: pointer;" onclick="viewProfile('${m.id}')" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='translateY(0)'">
+            <div style="background:${cardBg}; border:${cardBorder}; padding:12px; border-radius:12px; display:flex; align-items:center; gap:12px; transition: transform 0.2s; cursor: pointer;" onclick="viewProfile(${jsArg(m.id)})" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='translateY(0)'">
                 <div style="background:${dateBg}; color:${dateColor}; min-width:38px; height:42px; border-radius:10px; display:flex; flex-direction:column; align-items:center; justify-content:center; font-weight:bold; line-height:1;">
                     <span style="font-size:10px; opacity:0.8; margin-bottom:2px;">${day}</span>
                     <span style="font-size:12px;">${getMonthAbbr(mth)}</span>
                 </div>
                 <div style="flex:1; min-width:0;">
                     <div style="display:flex; align-items:center; gap:6px;">
-                        <span style="font-size:13px; font-weight:600; color:var(--text-primary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${m.rank} ${m.warName}</span>
+                        <span style="font-size:13px; font-weight:600; color:var(--text-primary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(m.rank)} ${esc(m.warName)}</span>
                         ${isToday ? '<span>🎂</span>' : ''}
                     </div>
-                    <div style="font-size:11px; color:var(--text-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${m.section}</div>
+                    <div style="font-size:11px; color:var(--text-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(m.section)}</div>
                 </div>
                 ${avatarHtml}
             </div>
@@ -1162,6 +1273,7 @@ let currentEscalaFilter = 'all';
 
 // === ESCALA DE SERVIÇO ===
 function renderEscala() {
+    const canChangeStatus = hasPermission('manageRoster') || hasPermission('managePersonnel');
     const summary = document.getElementById('statusSummary');
     summary.innerHTML = '';
     
@@ -1204,7 +1316,7 @@ function renderEscala() {
             <div style="font-size:20px; font-weight:bold; color:${cfg.color}">${count}</div>
         `;
 
-        if (['ferias', 'licenca', 'afastado'].includes(cfg.key)) {
+        if (['ferias', 'licenca', 'afastado'].includes(cfg.key) && canChangeStatus) {
             const btnAdd = document.createElement('button');
             btnAdd.className = 'btn-status-add';
             btnAdd.innerHTML = '<i data-lucide="plus"></i>';
@@ -1247,21 +1359,21 @@ function renderEscala() {
         const st = m.status || 'disponivel';
         const cfg = STATUS_CFG[st];
         const avatarHtml = m.photo
-            ? `<img src="${m.photo}" class="escala-avatar-img" alt="">`
-            : `<div class="escala-avatar">${(m.warName||'?').substring(0,2).toUpperCase()}</div>`;
-        const reasonText = m.statusReason ? ` (${m.statusReason})` : '';
+            ? `<img src="${esc(m.photo)}" class="escala-avatar-img" alt="">`
+            : `<div class="escala-avatar">${esc((m.warName||'?').substring(0,2).toUpperCase())}</div>`;
+        const reasonText = m.statusReason ? ` (${esc(m.statusReason)})` : '';
         const returnText = m.statusReturnDate ? ` · Retorno: ${formatDateBR(m.statusReturnDate)}` : '';
         const tr = document.createElement('tr');
         tr.innerHTML = `
             <td><div style="display:flex;align-items:center;gap:10px">
                 ${avatarHtml}
-                <div><strong>${m.rank} ${m.warName}</strong><br><small>${m.fullName}</small></div>
+                <div><strong>${esc(m.rank)} ${esc(m.warName)}</strong><br><small>${esc(m.fullName)}</small></div>
             </div></td>
-            <td>${m.section}</td>
-            <td>${m.function}</td>
-            <td><span class="status-badge" style="color:${cfg.color};background:${cfg.bg}" title="${m.statusReason||''}">${cfg.label}${reasonText}${returnText}</span></td>
+            <td>${esc(m.section)}</td>
+            <td>${esc(m.function)}</td>
+            <td><span class="status-badge" style="color:${cfg.color};background:${cfg.bg}" title="${esc(m.statusReason||'')}">${cfg.label}${reasonText}${returnText}</span></td>
             <td data-html2canvas-ignore>
-                <select class="escala-status-select" onchange="quickChangeStatus('${m.id}', this.value)">
+                <select class="escala-status-select" ${canChangeStatus ? '' : 'disabled'} onchange="quickChangeStatus(${jsArg(m.id)}, this.value)">
                     ${Object.entries(STATUS_CFG).map(([k,c]) => 
                         k === 'missao' && st !== 'missao' 
                         ? `<option value="${k}" disabled>Em Missão (Use aba Missões)</option>`
@@ -1273,6 +1385,7 @@ function renderEscala() {
 }
 
 function quickChangeStatus(id, newStatus) {
+    if (!requirePermission('manageRoster', 'managePersonnel')) { renderEscala(); return; }
     const m = id ? state.personnel.find(x => x.id === id) : null;
     const needsDetail = newStatus === 'licenca' || newStatus === 'afastado' || newStatus === 'ferias';
     
@@ -1292,9 +1405,9 @@ function quickChangeStatus(id, newStatus) {
         
         if (!id) {
             milSelectContainer.style.display = 'block';
-            milSelect.innerHTML = state.personnel
+            milSelect.innerHTML = [...state.personnel]
                 .sort((a,b) => getRankWeight(a.rank) - getRankWeight(b.rank))
-                .map(p => `<option value="${p.id}">${p.rank} ${p.warName} (${p.section})</option>`)
+                .map(p => `<option value="${esc(p.id)}">${esc(p.rank)} ${esc(p.warName)} (${esc(p.section)})</option>`)
                 .join('');
         } else {
             milSelectContainer.style.display = 'none';
@@ -1395,6 +1508,7 @@ function setupPersonnelForm() {
     });
 
     document.getElementById('btnConfirmStatusChange').addEventListener('click', () => {
+        if (!requirePermission('manageRoster', 'managePersonnel')) return;
         try {
             let id = document.getElementById('scMilId').value;
             if (!id) {
@@ -1434,6 +1548,7 @@ function setupPersonnelForm() {
 
     document.getElementById('personnelForm').addEventListener('submit', e => {
         e.preventDefault();
+        if (!requirePermission('managePersonnel')) return;
         try {
             const id = document.getElementById('milId').value;
             const existing = id ? state.personnel.find(m => m.id === id) : null;
@@ -1542,7 +1657,7 @@ function renderPersonnelList() {
         sectionWrap.style.marginBottom = '24px';
         
         const header = document.createElement('h3');
-        header.innerHTML = `${section} <i data-lucide="chevron-down" class="collapse-icon"></i>`;
+        header.innerHTML = `${esc(section)} <i data-lucide="chevron-down" class="collapse-icon"></i>`;
         header.style.marginBottom = '12px';
         header.style.color = 'var(--accent-color)';
         header.style.borderBottom = '2px solid var(--border-color)';
@@ -1593,28 +1708,28 @@ function renderPersonnelList() {
             const cfg = STATUS_CFG[st] || STATUS_CFG['disponivel'];
             const initials = (m.warName||'?').substring(0,2).toUpperCase();
             const avatarHtml = m.photo
-                ? `<img src="${m.photo}" class="escala-avatar-img" alt="">`
-                : `<div class="escala-avatar">${initials}</div>`;
+                ? `<img src="${esc(m.photo)}" class="escala-avatar-img" alt="">`
+                : `<div class="escala-avatar">${esc(initials)}</div>`;
                 
             const isAvailable = st === 'disponivel';
-            const reasonText = (!isAvailable && m.statusReason) ? ` (${m.statusReason})` : '';
+            const reasonText = (!isAvailable && m.statusReason) ? ` (${esc(m.statusReason)})` : '';
             const returnText = (!isAvailable && m.statusReturnDate) ? ` · Retorno: ${formatDateBR(m.statusReturnDate)}` : '';
             const canEdit = hasPermission('managePersonnel') && checkAuthorRule(m);
             const canDelete = hasPermission('deletePersonnel') && checkAuthorRule(m);
 
             tbodyHtml += `
-            <tr class="personnel-row" style="cursor:pointer; transition: background 0.2s;" onclick="viewProfile('${m.id}')" onmouseover="this.style.background='var(--bg-tertiary)'" onmouseout="this.style.background='transparent'">
+            <tr class="personnel-row" style="cursor:pointer; transition: background 0.2s;" onclick="viewProfile(${jsArg(m.id)})" onmouseover="this.style.background='var(--bg-tertiary)'" onmouseout="this.style.background='transparent'">
                 <td>
                     <div style="display:flex;align-items:center;gap:10px">
                         ${avatarHtml}
-                        <div><strong>${m.rank} ${m.warName}</strong></div>
+                        <div><strong>${esc(m.rank)} ${esc(m.warName)}</strong></div>
                     </div>
                 </td>
-                <td style="color:var(--text-secondary)">${m.function || '-'}</td>
+                <td style="color:var(--text-secondary)">${esc(m.function || '-')}</td>
                 <td><span class="status-badge" style="color:${cfg.color};background:${cfg.bg}">${cfg.label}${reasonText}${returnText}</span></td>
                 <td style="text-align:right" data-html2canvas-ignore>
-                    ${canEdit ? `<button class="icon-btn" onclick="event.stopPropagation(); editPersonnel(event,'${m.id}')"><i data-lucide="edit-2"></i></button>` : ''}
-                    ${canDelete ? `<button class="icon-btn delete" onclick="event.stopPropagation(); deletePersonnel(event,'${m.id}')"><i data-lucide="trash-2"></i></button>` : ''}
+                    ${canEdit ? `<button class="icon-btn" onclick="event.stopPropagation(); editPersonnel(event,${jsArg(m.id)})"><i data-lucide="edit-2"></i></button>` : ''}
+                    ${canDelete ? `<button class="icon-btn delete" onclick="event.stopPropagation(); deletePersonnel(event,${jsArg(m.id)})"><i data-lucide="trash-2"></i></button>` : ''}
                 </td>
             </tr>`;
         });
@@ -1640,6 +1755,7 @@ function renderPersonnelList() {
 }
 
 function editPersonnel(event, id) {
+    if (!requirePermission('managePersonnel') || !requireAuthorRule(state.personnel.find(m => m.id === id))) return;
     event.stopPropagation();
     const m = state.personnel.find(x => x.id === id);
     if (!m) return;
@@ -1672,6 +1788,7 @@ function editPersonnel(event, id) {
 }
 
 function deletePersonnel(event, id) {
+    if (!requirePermission('deletePersonnel') || !requireAuthorRule(state.personnel.find(m => m.id === id))) return;
     event.stopPropagation();
     if (confirm('Excluir este militar?')) {
         state.personnel   = state.personnel.filter(m => m.id !== id);
@@ -1697,8 +1814,8 @@ function viewProfile(id) {
     const st  = m.status || 'disponivel';
     const cfg = STATUS_CFG[st];
     const avatarHtml = m.photo
-        ? `<img src="${m.photo}" style="width:80px;height:80px;border-radius:50%;object-fit:cover" alt="">`
-        : `<div class="profile-avatar-large">${initials}</div>`;
+        ? `<img src="${esc(m.photo)}" style="width:80px;height:80px;border-radius:50%;object-fit:cover" alt="">`
+        : `<div class="profile-avatar-large">${esc(initials)}</div>`;
 
     let age = '-';
     if (m.birthDate) {
@@ -1712,7 +1829,7 @@ function viewProfile(id) {
             const pc = PRIORITY_CFG[t.priority||'media'];
             const statusLabel = {todo:'A Fazer',progress:'Em Andamento',done:'Concluído'}[t.status];
             return `<div class="occ-item" style="border:1px solid var(--border-color);border-radius:8px;padding:12px;margin-bottom:8px">
-                <span style="font-weight:500">${t.title}</span>
+                <span style="font-weight:500">${esc(t.title)}</span>
                 <div style="display:flex;gap:6px;margin-top:8px">
                     <span class="status-badge" style="color:${pc.color};background:${pc.bg}">${pc.label}</span>
                     <span class="mil-section-badge">${statusLabel}</span>
@@ -1722,17 +1839,9 @@ function viewProfile(id) {
         : '<p style="color:var(--text-secondary)">Nenhuma tarefa designada.</p>';
 
     // Filtro de Ocorrências baseado em regras
-    const isCbSd = (m.rank === 'Cb' || m.rank === 'Sd');
     const occs = state.occurrences
         .filter(o => o.militarId === id)
-        .filter(o => {
-            if (hasPermission('viewRestricted')) return true;
-            // Sem permissão especial, só vê Cb/Sd
-            if (!isCbSd) return false;
-            // Sem permissão especial, não vê coisas do Admin
-            if (o.createdByRole === 'admin' && !hasPermission('isAdmin')) return false;
-            return true;
-        })
+        .filter(canViewOccurrence)
         .sort((a,b) => new Date(b.date) - new Date(a.date));
 
     const occsHtml = occs.length
@@ -1741,12 +1850,12 @@ function viewProfile(id) {
             const canDeleteOcc = hasPermission('addOccurrences') && checkAuthorRule(o);
             return `<div class="occ-item" style="border:1px solid var(--border-color);border-radius:8px;padding:12px;margin-bottom:8px">
                 <div style="display:flex;align-items:center;gap:10px">
-                    <span class="status-badge" style="color:${oc.color};background:${oc.color}20">${o.type}</span>
+                    <span class="status-badge" style="color:${oc.color};background:${oc.color}20">${esc(o.type)}</span>
                     <span style="font-size:13px;color:var(--text-secondary)">${new Date(o.date+'T12:00:00').toLocaleDateString('pt-BR')}</span>
                 </div>
-                <p style="margin-top:6px;font-size:14px;white-space:pre-wrap">${o.description}</p>
+                <p style="margin-top:6px;font-size:14px;white-space:pre-wrap">${esc(o.description)}</p>
                 ${canDeleteOcc ? `
-                <button class="icon-btn delete" style="margin-top:8px" onclick="deleteOccurrence('${o.id}')">
+                <button class="icon-btn delete" style="margin-top:8px" onclick="deleteOccurrence(${jsArg(o.id)})">
                     <i data-lucide="trash-2"></i>
                 </button>` : ''}
             </div>`;
@@ -1757,27 +1866,27 @@ function viewProfile(id) {
         <div class="profile-header">
             ${avatarHtml}
             <div>
-                <h2>${m.rank} ${m.warName}</h2>
-                <p>${m.fullName}</p>
+                <h2>${esc(m.rank)} ${esc(m.warName)}</h2>
+                <p>${esc(m.fullName)}</p>
                 <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
-                    <span class="mil-section-badge">${m.section}</span>
-                    <span class="status-badge" style="color:${cfg.color};background:${cfg.bg}" title="${m.statusReason||''}">${cfg.label}${m.statusReason ? ` (${m.statusReason})` : ''}</span>
+                    <span class="mil-section-badge">${esc(m.section)}</span>
+                    <span class="status-badge" style="color:${cfg.color};background:${cfg.bg}" title="${esc(m.statusReason||'')}">${cfg.label}${m.statusReason ? ` (${esc(m.statusReason)})` : ''}</span>
                 </div>
             </div>
             <div class="profile-actions">
                 ${(hasPermission('managePersonnel') && checkAuthorRule(m)) ? 
-                `<button class="btn btn-outline" onclick="editPersonnel(event,'${m.id}')"><i data-lucide="edit"></i> Editar</button>` : ''}
+                `<button class="btn btn-outline" onclick="editPersonnel(event,${jsArg(m.id)})"><i data-lucide="edit"></i> Editar</button>` : ''}
             </div>
         </div>
         <div class="profile-details-grid">
-            <div class="detail-item"><label>Função</label><p>${m.function}</p></div>
-            <div class="detail-item"><label>Telefone</label><p>${m.phone||'-'}</p></div>
+            <div class="detail-item"><label>Função</label><p>${esc(m.function)}</p></div>
+            <div class="detail-item"><label>Telefone</label><p>${esc(m.phone||'-')}</p></div>
             <div class="detail-item"><label>Data de Nascimento</label><p>${m.birthDate ? new Date(m.birthDate+'T12:00:00').toLocaleDateString('pt-BR') : '-'} (${age})</p></div>
-            ${(m.statusReason) ? `<div class="detail-item"><label>Motivo do Afastamento</label><p>${m.statusReason}</p></div>` : ''}
+            ${(m.statusReason) ? `<div class="detail-item"><label>Motivo do Afastamento</label><p>${esc(m.statusReason)}</p></div>` : ''}
             ${(m.statusReturnDate) ? `<div class="detail-item"><label>Previsão de Retorno</label><p style="font-weight:600;color:var(--accent-color)">${formatDateBR(m.statusReturnDate)}</p></div>` : ''}
-            <div class="detail-item full-width"><label>Endereço</label><p>${m.address||'-'}</p></div>
-            <div class="detail-item full-width"><label>Especialidades</label><p>${m.skills||'-'}</p></div>
-            <div class="detail-item full-width"><label>Observações</label><p style="white-space:pre-wrap">${m.notes||'-'}</p></div>
+            <div class="detail-item full-width"><label>Endereço</label><p>${esc(m.address||'-')}</p></div>
+            <div class="detail-item full-width"><label>Especialidades</label><p>${esc(m.skills||'-')}</p></div>
+            <div class="detail-item full-width"><label>Observações</label><p style="white-space:pre-wrap">${esc(m.notes||'-')}</p></div>
         </div>
         <hr style="border:0;border-top:1px solid var(--border-color);margin:24px 0">
         <h3 style="margin-bottom:12px;font-size:16px">Tarefas Designadas</h3>
@@ -1786,7 +1895,7 @@ function viewProfile(id) {
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
             <h3 style="font-size:16px">Histórico de Ocorrências</h3>
             ${hasPermission('addOccurrences') ? `
-            <button class="btn btn-primary" onclick="openOccurrenceModal('${m.id}')">
+            <button class="btn btn-primary" onclick="openOccurrenceModal(${jsArg(m.id)})">
                 <i data-lucide="plus"></i> Nova Ocorrência
             </button>` : ''}
         </div>
@@ -1820,13 +1929,13 @@ function renderStatusHistory(militarId) {
             <div style="font-size:13px;padding:10px;background:var(--bg-tertiary);border-radius:8px;display:flex;flex-direction:column;gap:4px">
                 <div style="display:flex;justify-content:space-between;align-items:center">
                     <div style="display:flex;align-items:center;gap:6px">
-                        <span style="color:var(--text-secondary)">${oldCfg.label}</span>
+                        <span style="color:var(--text-secondary)">${esc(oldCfg.label)}</span>
                         <i data-lucide="arrow-right" style="width:12px;height:12px"></i>
-                        <span style="font-weight:600;color:${newCfg.color}">${newCfg.label}</span>
+                        <span style="font-weight:600;color:${newCfg.color}">${esc(newCfg.label)}</span>
                     </div>
                     <span style="font-size:11px;color:var(--text-secondary)">${new Date(h.date).toLocaleString('pt-BR')}</span>
                 </div>
-                ${h.reason && h.reason !== '-' ? `<div style="font-size:12px;color:var(--text-secondary);font-style:italic">Motivo: ${h.reason}</div>` : ''}
+                ${h.reason && h.reason !== '-' ? `<div style="font-size:12px;color:var(--text-secondary);font-style:italic">Motivo: ${esc(h.reason)}</div>` : ''}
             </div>
         `;
     }).join('');
@@ -1844,14 +1953,14 @@ function renderMissionHistoryForProfile(militarId) {
         return `
             <div style="font-size:13px;padding:12px;background:var(--bg-tertiary);border-radius:8px;border-left:3px solid ${color}">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                    <span style="font-weight:600;color:${color}">${m.reason}</span>
+                    <span style="font-weight:600;color:${color}">${esc(m.reason)}</span>
                     <span style="font-size:11px;color:var(--text-secondary)">${isCompleted ? 'Concluída' : 'Em Andamento'}</span>
                 </div>
                 <div style="font-size:12px;color:var(--text-secondary)">
                     <i data-lucide="calendar" style="width:12px;height:12px;vertical-align:middle"></i> 
                     ${formatDateBR(m.startDate)} até ${formatDateBR(m.endDate)}
                 </div>
-                ${m.notes ? `<div style="font-size:11px;color:var(--text-secondary);margin-top:6px;font-style:italic">Obs: ${m.notes}</div>` : ''}
+                ${m.notes ? `<div style="font-size:11px;color:var(--text-secondary);margin-top:6px;font-style:italic">Obs: ${esc(m.notes)}</div>` : ''}
             </div>
         `;
     }).join('');
@@ -1881,8 +1990,8 @@ function updateAssigneeSelects() {
         const selected = state.personnel.filter(m => currentTaskSelectedIds.has(m.id));
         tagsContainer.innerHTML = selected.map(m => `
             <div class="status-badge" style="background:var(--accent-color); color:white; display:flex; align-items:center; gap:6px; padding:4px 10px; border-radius:12px; font-size:12px;">
-                ${m.rank} ${m.warName}
-                <i data-lucide="x" style="width:12px; height:12px; cursor:pointer" onclick="toggleAssigneeSelection('${m.id}', false)"></i>
+                ${esc(m.rank)} ${esc(m.warName)}
+                <i data-lucide="x" style="width:12px; height:12px; cursor:pointer" onclick="toggleAssigneeSelection(${jsArg(m.id)}, false)"></i>
             </div>
         `).join('');
         lucide.createIcons();
@@ -1897,8 +2006,8 @@ function updateAssigneeSelects() {
         if (listContainer) {
             listContainer.innerHTML = filtered.map(m => `
                 <label style="display:flex; align-items:center; gap:8px; padding:4px 0; cursor:pointer; font-size:13px;">
-                    <input type="checkbox" name="taskAssignees" value="${m.id}" ${currentTaskSelectedIds.has(m.id) ? 'checked' : ''} onchange="toggleAssigneeSelection('${m.id}', this.checked)">
-                    ${m.rank} ${m.warName}
+                    <input type="checkbox" name="taskAssignees" value="${esc(m.id)}" ${currentTaskSelectedIds.has(m.id) ? 'checked' : ''} onchange="toggleAssigneeSelection(${jsArg(m.id)}, this.checked)">
+                    ${esc(m.rank)} ${esc(m.warName)}
                 </label>
             `).join('') || '<p style="font-size:12px; color:var(--text-secondary)">Nenhum militar encontrado.</p>';
         }
@@ -1917,7 +2026,7 @@ function updateAssigneeSelects() {
 
     const html = '<option value="all">Todos os Militares</option>' +
         [...state.personnel].sort((a,b)=>a.warName.localeCompare(b.warName))
-        .map(m => `<option value="${m.id}">${m.rank} ${m.warName}</option>`).join('');
+        .map(m => `<option value="${esc(m.id)}">${esc(m.rank)} ${esc(m.warName)}</option>`).join('');
 
     renderTags();
     renderCheckboxes();
@@ -1932,6 +2041,7 @@ function updateAssigneeSelects() {
 function setupTaskForm() {
     document.getElementById('taskForm').addEventListener('submit', e => {
         e.preventDefault();
+        if (!requirePermission('manageTasks')) return;
         const id = document.getElementById('taskId').value;
         const task = {
             id:         id || Date.now().toString(),
@@ -1989,18 +2099,18 @@ function renderTasks() {
             const p = assignees[0];
             const pInit = (p.warName||'?').substring(0,2).toUpperCase();
             const pAvat = p.photo
-                ? `<img src="${p.photo}" style="width:20px;height:20px;border-radius:50%;object-fit:cover">`
-                : `<div class="task-assignee-avatar">${pInit}</div>`;
-            assigneeHtml = `<div class="task-assignee">${pAvat} <span>${p.rank} ${p.warName}</span></div>`;
+                ? `<img src="${esc(p.photo)}" style="width:20px;height:20px;border-radius:50%;object-fit:cover">`
+                : `<div class="task-assignee-avatar">${esc(pInit)}</div>`;
+            assigneeHtml = `<div class="task-assignee">${pAvat} <span>${esc(p.rank)} ${esc(p.warName)}</span></div>`;
         } else {
             const avatars = assignees.slice(0, 5).map(p => {
                 const pInit = (p.warName||'?').substring(0,2).toUpperCase();
                 return p.photo
-                    ? `<img src="${p.photo}" style="width:18px;height:18px;border-radius:50%;object-fit:cover;border:1.5px solid var(--bg-secondary);margin-left:-6px">`
-                    : `<div class="task-assignee-avatar" style="width:18px;height:18px;font-size:7px;border:1.5px solid var(--bg-secondary);margin-left:-6px">${pInit}</div>`;
+                    ? `<img src="${esc(p.photo)}" style="width:18px;height:18px;border-radius:50%;object-fit:cover;border:1.5px solid var(--bg-secondary);margin-left:-6px">`
+                    : `<div class="task-assignee-avatar" style="width:18px;height:18px;font-size:7px;border:1.5px solid var(--bg-secondary);margin-left:-6px">${esc(pInit)}</div>`;
             }).join('');
             
-            const namesList = assignees.map(p => `${p.rank} ${p.warName}`).join(', ');
+            const namesList = assignees.map(p => `${esc(p.rank)} ${esc(p.warName)}`).join(', ');
             
             assigneeHtml = `
                 <div class="task-assignee-multi" style="width:100%">
@@ -2031,24 +2141,24 @@ function renderTasks() {
 
         card.innerHTML = `
             <div class="task-actions">
-                ${canEditTask ? `<button class="icon-btn" onclick="editTask('${t.id}')"><i data-lucide="edit-2" style="width:14px;height:14px"></i></button>` : ''}
-                ${canDeleteTask ? `<button class="icon-btn delete" onclick="deleteTask('${t.id}')"><i data-lucide="trash-2" style="width:14px;height:14px"></i></button>` : ''}
+                ${canEditTask ? `<button class="icon-btn" onclick="editTask(${jsArg(t.id)})"><i data-lucide="edit-2" style="width:14px;height:14px"></i></button>` : ''}
+                ${canDeleteTask ? `<button class="icon-btn delete" onclick="deleteTask(${jsArg(t.id)})"><i data-lucide="trash-2" style="width:14px;height:14px"></i></button>` : ''}
             </div>
             <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
                 <span class="status-badge" style="color:${pc.color};background:${pc.bg}">${pc.label}</span>
             </div>
-            <h4>${t.title}</h4>
+            <h4>${esc(t.title)}</h4>
             
             <div class="task-details-expandable">
                 <p style="font-size:12px; color:var(--text-secondary); margin-top:8px; line-height:1.4;">
-                    ${t.description ? t.description.replace(/\n/g, '<br>') : 'Sem descrição adicional.'}
+                    ${t.description ? esc(t.description).replace(/\n/g, '<br>') : 'Sem descrição adicional.'}
                 </p>
             </div>
 
             ${deadHtml}
             <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-color)">
                 ${assigneeHtml}
-                <select onchange="updateTaskStatus('${t.id}', this.value)" style="padding:2px 4px;font-size:11px;width:auto;min-width:0">
+                <select ${hasPermission('manageTasks') ? '' : 'disabled'} onchange="updateTaskStatus(${jsArg(t.id)}, this.value)" style="padding:2px 4px;font-size:11px;width:auto;min-width:0">
                     <option value="todo" ${t.status==='todo'?'selected':''}>A Fazer</option>
                     <option value="progress" ${t.status==='progress'?'selected':''}>Andamento</option>
                     <option value="done" ${t.status==='done'?'selected':''}>Concluído</option>
@@ -2068,6 +2178,7 @@ function renderTasks() {
 }
 
 function editTask(id) {
+    if (!requirePermission('manageTasks') || !requireAuthorRule(state.tasks.find(t => t.id === id))) return;
     const t = state.tasks.find(x => x.id === id);
     if (!t) return;
     document.getElementById('taskId').value          = t.id;
@@ -2088,6 +2199,7 @@ function editTask(id) {
 }
 
 function updateTaskStatus(id, newStatus) {
+    if (!requirePermission('manageTasks')) { renderTasks(); return; }
     const t = state.tasks.find(x => x.id === id);
     if (t) {
         t.status = newStatus;
@@ -2101,6 +2213,7 @@ function updateTaskStatus(id, newStatus) {
 }
 
 function deleteTask(id) {
+    if (!requirePermission('manageTasks') || !requireAuthorRule(state.tasks.find(t => t.id === id))) return;
     if (confirm('Excluir esta tarefa?')) {
         state.tasks = state.tasks.filter(t => t.id !== id);
         saveState();
@@ -2114,6 +2227,7 @@ function deleteTask(id) {
 
 // === OCORRÊNCIAS ===
 function openOccurrenceModal(militarId) {
+    if (!requirePermission('addOccurrences')) return;
     document.getElementById('occurrenceForm').reset();
     document.getElementById('occId').value = '';
     document.getElementById('occMilitarId').value = militarId;
@@ -2124,6 +2238,7 @@ function openOccurrenceModal(militarId) {
 function setupOccurrenceForm() {
     document.getElementById('occurrenceForm').addEventListener('submit', e => {
         e.preventDefault();
+        if (!requirePermission('addOccurrences')) return;
         const id = document.getElementById('occId').value;
         const occ = {
             id:          id || Date.now().toString(),
@@ -2149,6 +2264,7 @@ function setupOccurrenceForm() {
 }
 
 function deleteOccurrence(id) {
+    if (!requirePermission('addOccurrences') || !requireAuthorRule(state.occurrences.find(o => o.id === id))) return;
     if (confirm('Excluir esta ocorrência?')) {
         const occ = state.occurrences.find(o => o.id === id);
         state.occurrences = state.occurrences.filter(o => o.id !== id);
@@ -2226,14 +2342,14 @@ function renderSearchResults(list) {
     }
 
     results.innerHTML = list.map((m, idx) => `
-        <div class="search-result-item" onclick="selectSearchResult('${m.id}')" 
+        <div class="search-result-item" onclick="selectSearchResult(${jsArg(m.id)})" 
              style="padding:12px;border-radius:8px;cursor:pointer;display:flex;align-items:center;gap:12px;margin-bottom:4px;transition:all 0.2s">
             <div class="escala-avatar" style="width:32px;height:32px;flex-shrink:0">
-                ${m.photo ? `<img src="${m.photo}" class="escala-avatar-img">` : (m.warName||'?').substring(0,2).toUpperCase()}
+                ${m.photo ? `<img src="${esc(m.photo)}" class="escala-avatar-img">` : esc((m.warName||'?').substring(0,2).toUpperCase())}
             </div>
             <div>
-                <div style="font-weight:600;font-size:14px">${m.rank} ${m.warName}</div>
-                <div style="font-size:12px;color:var(--text-secondary)">${m.section} · ${m.function}</div>
+                <div style="font-weight:600;font-size:14px">${esc(m.rank)} ${esc(m.warName)}</div>
+                <div style="font-size:12px;color:var(--text-secondary)">${esc(m.section)} · ${esc(m.function)}</div>
             </div>
         </div>
     `).join('');
@@ -2320,6 +2436,7 @@ function checkExpiredMissions() {
 }
 
 function emergencyWipeMissions() {
+    if (!requirePermission('isAdmin')) return;
     if (!confirm('ATENÇÃO: Isso vai apagar TODAS as missões e resetar o status de todos os militares para Disponível. Tem certeza?')) return;
     
     state.missions = [];
@@ -2342,6 +2459,7 @@ function emergencyWipeMissions() {
 }
 
 function concludeMission(id) {
+    if (!requirePermission('manageRoster')) return;
     if (!confirm('Registrar o retorno desta missão? Todos os militares voltarão para Disponível.')) return;
     const mission = state.missions.find(m => m.id === id);
     if (mission) {
@@ -2386,7 +2504,7 @@ function renderMissions() {
     }
 
     if (filteredMissions.length === 0 && searchQuery) {
-        grid.innerHTML = '<p style="grid-column:1/-1;color:var(--text-secondary);text-align:center;padding:40px;">Nenhuma missão encontrada para "<strong>' + searchQuery + '</strong>".</p>';
+        grid.innerHTML = '<p style="grid-column:1/-1;color:var(--text-secondary);text-align:center;padding:40px;">Nenhuma missão encontrada para "<strong>' + esc(searchQuery) + '</strong>".</p>';
         return;
     }
 
@@ -2396,25 +2514,25 @@ function renderMissions() {
     const renderCard = (m, isActive) => {
         const personnel = m.personnelIds.map(id => {
             const p = state.personnel.find(x => x.id === id);
-            return p ? `<span onclick="event.stopPropagation(); viewProfile('${p.id}')" style="cursor:pointer; color:var(--accent-color); font-weight:600; text-decoration:none; border-bottom:1px solid transparent;" onmouseover="this.style.borderBottom='1px solid var(--accent-color)'" onmouseout="this.style.borderBottom='1px solid transparent'">${p.rank} ${p.warName}</span>` : 'Desconhecido';
+            return p ? `<span onclick="event.stopPropagation(); viewProfile(${jsArg(p.id)})" style="cursor:pointer; color:var(--accent-color); font-weight:600; text-decoration:none; border-bottom:1px solid transparent;" onmouseover="this.style.borderBottom='1px solid var(--accent-color)'" onmouseout="this.style.borderBottom='1px solid transparent'">${esc(p.rank)} ${esc(p.warName)}</span>` : 'Desconhecido';
         }).join(', ');
 
         const buttons = isActive ? `
-            <button class="btn-icon" onclick="event.stopPropagation(); concludeMission('${m.id}')" title="Registrar Retorno" style="color:#10b981">
+            <button class="btn-icon" onclick="event.stopPropagation(); concludeMission(${jsArg(m.id)})" title="Registrar Retorno" style="color:#10b981">
                 <i data-lucide="log-out"></i>
             </button>
-            <button class="btn-icon" onclick="event.stopPropagation(); editMission('${m.id}')" title="Editar Missão">
+            <button class="btn-icon" onclick="event.stopPropagation(); editMission(${jsArg(m.id)})" title="Editar Missão">
                 <i data-lucide="edit-2"></i>
             </button>
-            <button class="btn-icon delete" onclick="event.stopPropagation(); deleteMission('${m.id}')">
+            <button class="btn-icon delete" onclick="event.stopPropagation(); deleteMission(${jsArg(m.id)})">
                 <i data-lucide="trash-2"></i>
             </button>
         ` : `
             <span class="status-badge" style="background:rgba(16,185,129,0.1); color:#10b981; margin-right:8px; border:1px solid rgba(16,185,129,0.2);">Concluída</span>
-            <button class="btn-icon" onclick="event.stopPropagation(); reactivateMission('${m.id}')" title="Reativar Missão" style="color:var(--accent-color)">
+            <button class="btn-icon" onclick="event.stopPropagation(); reactivateMission(${jsArg(m.id)})" title="Reativar Missão" style="color:var(--accent-color)">
                 <i data-lucide="refresh-cw"></i>
             </button>
-            <button class="btn-icon delete" onclick="event.stopPropagation(); deleteMission('${m.id}')">
+            <button class="btn-icon delete" onclick="event.stopPropagation(); deleteMission(${jsArg(m.id)})">
                 <i data-lucide="trash-2"></i>
             </button>
         `;
@@ -2422,9 +2540,9 @@ function renderMissions() {
         return `
             <div class="mission-card ${isActive ? '' : 'completed'}" onclick="this.classList.toggle('expanded')">
                 <div style="display:flex; justify-content:space-between; align-items:start;">
-                    <h4 style="color:${isActive ? 'var(--text-primary)' : 'var(--text-secondary)'};">${m.reason}</h4>
+                    <h4 style="color:${isActive ? 'var(--text-primary)' : 'var(--text-secondary)'};">${esc(m.reason)}</h4>
                     <div style="display:flex; gap:8px; align-items:center;">
-                        ${buttons}
+                        ${hasPermission('manageRoster') ? buttons : ''}
                     </div>
                 </div>
                 <div class="mission-mil-list">
@@ -2438,7 +2556,7 @@ function renderMissions() {
                 <div class="mission-details-expand">
                     <p style="font-size:11px; color:var(--text-secondary); text-transform:uppercase; letter-spacing:1px; margin-bottom:8px; font-weight:700;">Observações Detalhadas</p>
                     <div style="padding:12px; background:var(--bg-primary); border-radius:8px; font-size:13px; color:var(--text-primary); border:1px solid var(--border-color);">
-                        ${m.notes || 'Nenhuma observação registrada para esta missão.'}
+                        ${esc(m.notes || 'Nenhuma observação registrada para esta missão.')}
                     </div>
                     <div style="text-align:center; margin-top:16px;">
                         <i data-lucide="chevron-up" style="width:16px; height:16px; color:var(--text-secondary); opacity:0.5"></i>
@@ -2491,10 +2609,10 @@ function setupMissionForm() {
             
             // Popular lista de militares com checkboxes
             const list = document.getElementById('missionPersonnelList');
-            list.innerHTML = state.personnel.sort((a,b) => getRankWeight(a.rank) - getRankWeight(b.rank)).map(m => `
-                <div class="mission-mil-row" data-search="${(m.rank + ' ' + m.warName).toLowerCase()}" style="display:flex; align-items:center; gap:8px; padding:4px 0;">
-                    <input type="checkbox" name="missionMils" value="${m.id}" id="chk_${m.id}">
-                    <label for="chk_${m.id}" style="font-size:13px; cursor:pointer;">${m.rank} ${m.warName}</label>
+            list.innerHTML = [...state.personnel].sort((a,b) => getRankWeight(a.rank) - getRankWeight(b.rank)).map(m => `
+                <div class="mission-mil-row" data-search="${esc((m.rank + ' ' + m.warName).toLowerCase())}" style="display:flex; align-items:center; gap:8px; padding:4px 0;">
+                    <input type="checkbox" name="missionMils" value="${esc(m.id)}" id="chk_${esc(m.id)}">
+                    <label for="chk_${esc(m.id)}" style="font-size:13px; cursor:pointer;">${esc(m.rank)} ${esc(m.warName)}</label>
                 </div>
             `).join('');
             
@@ -2514,6 +2632,7 @@ function setupMissionForm() {
 
     document.getElementById('missionForm').addEventListener('submit', e => {
         e.preventDefault();
+        if (!requirePermission('manageRoster')) return;
         const missionId = document.getElementById('missionId').value;
         const selectedMils = Array.from(document.querySelectorAll('input[name="missionMils"]:checked')).map(cb => cb.value);
         
@@ -2577,6 +2696,7 @@ function setupMissionForm() {
 }
 
 function editMission(id) {
+    if (!requirePermission('manageRoster')) return;
     const m = state.missions.find(x => x.id === id);
     if (!m) return;
 
@@ -2588,10 +2708,10 @@ function editMission(id) {
     document.getElementById('missionNotes').value = m.notes;
 
     const list = document.getElementById('missionPersonnelList');
-    list.innerHTML = state.personnel.sort((a,b) => getRankWeight(a.rank) - getRankWeight(b.rank)).map(p => `
-        <div class="mission-mil-row" data-search="${(p.rank + ' ' + p.warName).toLowerCase()}" style="display:flex; align-items:center; gap:8px; padding:4px 0;">
-            <input type="checkbox" name="missionMils" value="${p.id}" id="chk_${p.id}" ${m.personnelIds.includes(p.id) ? 'checked' : ''}>
-            <label for="chk_${p.id}" style="font-size:13px; cursor:pointer;">${p.rank} ${p.warName}</label>
+    list.innerHTML = [...state.personnel].sort((a,b) => getRankWeight(a.rank) - getRankWeight(b.rank)).map(p => `
+        <div class="mission-mil-row" data-search="${esc((p.rank + ' ' + p.warName).toLowerCase())}" style="display:flex; align-items:center; gap:8px; padding:4px 0;">
+            <input type="checkbox" name="missionMils" value="${esc(p.id)}" id="chk_${esc(p.id)}" ${m.personnelIds.includes(p.id) ? 'checked' : ''}>
+            <label for="chk_${esc(p.id)}" style="font-size:13px; cursor:pointer;">${esc(p.rank)} ${esc(p.warName)}</label>
         </div>
     `).join('');
 
@@ -2599,6 +2719,7 @@ function editMission(id) {
 }
 
 function deleteMission(id) {
+    if (!requirePermission('manageRoster')) return;
     if (confirm('Excluir esta missão?')) {
         const mission = state.missions.find(m => m.id === id);
         if (mission) {
@@ -2619,6 +2740,7 @@ function deleteMission(id) {
 }
 
 function reactivateMission(id) {
+    if (!requirePermission('manageRoster')) return;
     if (!confirm('Reativar esta missão? Os militares selecionados voltarão ao status "Em Missão".')) return;
     const mission = state.missions.find(m => m.id === id);
     if (mission) {
@@ -2721,8 +2843,8 @@ function renderServicePersonnelSelectionList(post) {
 
     container.innerHTML = filtered.map(m => `
         <div style="display:flex; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--border-color);">
-            <input type="checkbox" id="sel_${m.id}" value="${m.id}" ${selectedIds.includes(m.id) ? 'checked' : ''} onchange="togglePostAssignment('${post}', '${m.id}', this.checked)">
-            <label for="sel_${m.id}" style="font-size:13px; cursor:pointer; flex:1;">${m.rank} ${m.warName} <small style="color:var(--text-secondary)">(${m.section})</small></label>
+            <input type="checkbox" id="sel_${esc(m.id)}" value="${esc(m.id)}" ${selectedIds.includes(m.id) ? 'checked' : ''} onchange="togglePostAssignment('${post}', ${jsArg(m.id)}, this.checked)">
+            <label for="sel_${esc(m.id)}" style="font-size:13px; cursor:pointer; flex:1;">${esc(m.rank)} ${esc(m.warName)} <small style="color:var(--text-secondary)">(${esc(m.section)})</small></label>
         </div>
     `).join('');
 
@@ -2822,18 +2944,18 @@ function renderOtherActivitiesInputs() {
                 <div style="display:grid; grid-template-columns: 1fr 1fr auto; gap:12px; align-items: end;">
                     <div class="form-group" style="margin:0;">
                         <label style="font-size:11px;">Nome da Atividade</label>
-                        <input type="text" value="${act.name}" oninput="updateActivityData('${act.id}', 'name', this.value)" placeholder="Ex: Faxina, Instrução...">
+                        <input type="text" value="${esc(act.name)}" oninput="updateActivityData(${jsArg(act.id)}, 'name', this.value)" placeholder="Ex: Faxina, Instrução...">
                     </div>
                     <div class="form-group" style="margin:0;">
                         <label style="font-size:11px;">Observação</label>
-                        <input type="text" value="${act.observation}" oninput="updateActivityData('${act.id}', 'observation', this.value)" placeholder="Ex: Pavilhão central...">
+                        <input type="text" value="${esc(act.observation)}" oninput="updateActivityData(${jsArg(act.id)}, 'observation', this.value)" placeholder="Ex: Pavilhão central...">
                     </div>
-                    <button type="button" class="btn btn-icon delete" onclick="removeOtherActivity('${act.id}')" title="Remover Atividade">
+                    <button type="button" class="btn btn-icon delete" onclick="removeOtherActivity(${jsArg(act.id)})" title="Remover Atividade">
                         <i data-lucide="trash-2"></i>
                     </button>
                 </div>
                 <div style="margin-top:12px;">
-                    <button type="button" class="btn ${btnClass} btn-sm" style="width:100%; justify-content:space-between;" onclick="openActivitySelection('${act.id}')">
+                    <button type="button" class="btn ${btnClass} btn-sm" style="width:100%; justify-content:space-between;" onclick="openActivitySelection(${jsArg(act.id)})">
                         <span><i data-lucide="users" style="width:14px; height:14px; vertical-align:middle; margin-right:4px;"></i> Militares Escalados${countText}</span>
                         <i data-lucide="chevron-right" style="width:14px; height:14px;"></i>
                     </button>
@@ -2881,8 +3003,8 @@ function renderActivityPersonnelSelectionList(activityId) {
 
     container.innerHTML = filtered.map(m => `
         <div style="display:flex; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--border-color);">
-            <input type="checkbox" id="sel_act_${m.id}" value="${m.id}" ${selectedIds.includes(m.id) ? 'checked' : ''} onchange="toggleActivityAssignment('${activityId}', '${m.id}', this.checked)">
-            <label for="sel_act_${m.id}" style="font-size:13px; cursor:pointer; flex:1;">${m.rank} ${m.warName} <small style="color:var(--text-secondary)">(${m.section})</small></label>
+            <input type="checkbox" id="sel_act_${esc(m.id)}" value="${esc(m.id)}" ${selectedIds.includes(m.id) ? 'checked' : ''} onchange="toggleActivityAssignment(${jsArg(activityId)}, ${jsArg(m.id)}, this.checked)">
+            <label for="sel_act_${esc(m.id)}" style="font-size:13px; cursor:pointer; flex:1;">${esc(m.rank)} ${esc(m.warName)} <small style="color:var(--text-secondary)">(${esc(m.section)})</small></label>
         </div>
     `).join('');
 
@@ -2933,6 +3055,7 @@ function setupServiceForm() {
 
     document.getElementById('serviceForm').addEventListener('submit', e => {
         e.preventDefault();
+        if (!requirePermission('manageRoster')) return;
         const serviceId = document.getElementById('serviceId').value;
         const assignments = [];
         const selectedMils = [];
@@ -3009,6 +3132,7 @@ function setupServiceForm() {
 }
 
 function editServiceRoster(id) {
+    if (!requirePermission('manageRoster')) return;
     const r = state.serviceRosters.find(x => x.id === id);
     if (!r) return;
 
@@ -3039,16 +3163,16 @@ function renderServiceRosters() {
         return;
     }
 
-    grid.innerHTML = state.serviceRosters.sort((a,b) => new Date(b.date) - new Date(a.date)).map(s => {
+    grid.innerHTML = [...state.serviceRosters].sort((a,b) => new Date(b.date) - new Date(a.date)).map(s => {
         const details = s.assignments.map(a => {
             let name = 'Desconhecido';
             if (a.personnelId === 'ext_rhickelmi') {
                 name = 'Cb RHICKELMI (Externo)';
             } else {
                 const p = state.personnel.find(x => x.id === a.personnelId);
-                if (p) name = `${p.rank} ${p.warName}`;
+                if (p) name = `${esc(p.rank)} ${esc(p.warName)}`;
             }
-            return `<div><strong>${a.post}:</strong> ${name}</div>`;
+            return `<div><strong>${esc(a.post)}:</strong> ${name}</div>`;
         }).join('');
         
         let extraDetails = '';
@@ -3056,30 +3180,30 @@ function renderServiceRosters() {
             extraDetails = s.otherActivities.map(act => {
                 const pNames = act.personnelIds.map(id => {
                     const p = state.personnel.find(x => x.id === id);
-                    return p ? `${p.rank} ${p.warName}` : 'Desconhecido';
+                    return p ? `${esc(p.rank)} ${esc(p.warName)}` : 'Desconhecido';
                 }).join(', ');
                 return `<div style="margin-top:6px; padding-top:4px; border-top:1px dashed var(--border-color); font-style:italic;">
-                    <strong>${act.name}:</strong> ${pNames}<br>
-                    <small>${act.observation || ''}</small>
+                    <strong>${esc(act.name)}:</strong> ${pNames}<br>
+                    <small>${esc(act.observation || '')}</small>
                 </div>`;
             }).join('');
         }
 
         return `
             <div class="notice-card" style="border-left-color: var(--accent-color); font-size:12px; position:relative;">
-                <div class="task-actions" style="top:8px; right:8px;">
-                    <button class="icon-btn" onclick="editServiceRoster('${s.id}')" title="Editar Escala">
+                ${hasPermission('manageRoster') ? `<div class="task-actions" style="top:8px; right:8px;">
+                    <button class="icon-btn" onclick="editServiceRoster(${jsArg(s.id)})" title="Editar Escala">
                         <i data-lucide="edit-2" style="width:14px;height:14px"></i>
                     </button>
-                    <button class="icon-btn delete" onclick="deleteServiceRoster('${s.id}')">
+                    <button class="icon-btn delete" onclick="deleteServiceRoster(${jsArg(s.id)})">
                         <i data-lucide="trash-2" style="width:14px;height:14px"></i>
                     </button>
-                </div>
+                </div>` : ''}
                 <h4 style="color:var(--accent-color); margin-bottom:10px;">Serviço: ${formatDateBR(s.date)}</h4>
                 <div style="display:grid; gap:4px;">${details}</div>
                 <div style="margin-top:10px;">${extraDetails}</div>
                 <div style="margin-top:15px; border-top:1px solid var(--border-color); padding-top:10px;">
-                    <button class="btn btn-primary btn-sm" style="width:100%; font-size:11px;" onclick="generateAditamento('${s.id}')">
+                    <button class="btn btn-primary btn-sm" style="width:100%; font-size:11px;" onclick="generateAditamento(${jsArg(s.id)})">
                         <i data-lucide="file-text" style="width:12px; height:12px; margin-right:4px;"></i> Gerar Aditamento
                     </button>
                 </div>
@@ -3137,12 +3261,12 @@ function generateAditamento(id) {
         const R = rightCol[i] || { post: '', rank: '', name: '' };
         assignmentsRows += `
             <tr style="height: 25px;">
-                <td style="border: 1px solid black; padding: 2px 5px; font-size: 10pt; width: 22%;">${L.post}</td>
-                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 8%;">${L.rank}</td>
-                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 20%;">${L.name}</td>
-                <td style="border: 1px solid black; padding: 2px 5px; font-size: 10pt; width: 22%;">${R.post}</td>
-                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 8%;">${R.rank}</td>
-                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 20%;">${R.name}</td>
+                <td style="border: 1px solid black; padding: 2px 5px; font-size: 10pt; width: 22%;">${esc(L.post)}</td>
+                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 8%;">${esc(L.rank)}</td>
+                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 20%;">${esc(L.name)}</td>
+                <td style="border: 1px solid black; padding: 2px 5px; font-size: 10pt; width: 22%;">${esc(R.post)}</td>
+                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 8%;">${esc(R.rank)}</td>
+                <td style="border: 1px solid black; padding: 2px 5px; text-align: center; font-size: 10pt; width: 20%;">${esc(R.name)}</td>
             </tr>`;
     }
 
@@ -3152,10 +3276,10 @@ function generateAditamento(id) {
         roster.otherActivities.forEach(act => {
             const names = act.personnelIds.map(pid => {
                 const p = state.personnel.find(x => x.id === pid);
-                return p ? `${p.rank} ${p.warName}` : 'Desconhecido';
+                return p ? `${esc(p.rank)} ${esc(p.warName)}` : 'Desconhecido';
             }).join(', ');
             otherActivitiesHTML += `
-                <p style="margin: 0; font-size: 10pt;"><strong>${act.name.toUpperCase()}</strong>: ${names} ${act.observation ? '(' + act.observation + ')' : ''}</p>`;
+                <p style="margin: 0; font-size: 10pt;"><strong>${esc((act.name || '').toUpperCase())}</strong>: ${names} ${act.observation ? '(' + esc(act.observation) + ')' : ''}</p>`;
         });
     }
 
@@ -3175,7 +3299,7 @@ function generateAditamento(id) {
             </div>
 
             <div style="text-align: center; font-weight: bold; font-size: 12pt; margin-bottom: 25px; text-decoration: underline;">
-                Aditamento ao Boletim Interno Nr ${biNumber}
+                Aditamento ao Boletim Interno Nr ${esc(biNumber)}
             </div>
 
             <p style="text-align: justify; font-size: 11pt; margin-bottom: 25px;">Para conhecimento desta SU e devida execução, publico o seguinte:</p>
@@ -3255,6 +3379,7 @@ function generateAditamento(id) {
 }
 
 function deleteServiceRoster(id) {
+    if (!requirePermission('manageRoster')) return;
     if (confirm('Excluir este registro de serviço? Ao excluir, os militares escalados retornarão ao status Disponível.')) {
         const roster = state.serviceRosters.find(s => s.id === id);
         if (roster) {
@@ -3279,17 +3404,13 @@ function deleteServiceRoster(id) {
 // Inicializar formulários e eventos
 document.addEventListener('DOMContentLoaded', () => {
     setupMissionForm();
-    setupServiceForm();
-    setupTabs();
-    
-
 });
 
 function formatDateBR(dateStr) {
     if (!dateStr) return '';
     const parts = dateStr.split('-');
-    if (parts.length !== 3) return dateStr;
-    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+    if (parts.length !== 3) return esc(dateStr);
+    return esc(`${parts[2]}/${parts[1]}/${parts[0]}`);
 }
 
 // === GESTÃO DE USUÁRIOS (ADMIN) ===
@@ -3306,16 +3427,16 @@ function renderUsers() {
 
             return `
                 <tr>
-                    <td><strong>${u.name}</strong></td>
-                    <td style="color:var(--text-secondary)">${u.email}</td>
+                    <td><strong>${esc(u.name)}</strong>${u.role === 'pending' ? ' <span class="status-badge" style="color:#f59e0b;background:rgba(245,158,11,.12)">Aguardando liberação</span>' : ''}</td>
+                    <td style="color:var(--text-secondary)">${esc(u.email)}</td>
                     <td>
-                        <button class="btn btn-outline btn-sm" onclick="openPermissionsModal('${uid}')" ${isAdminEmail && !isMe ? 'disabled' : ''}>
+                        <button class="btn btn-outline btn-sm" onclick="openPermissionsModal(${jsArg(uid)})" ${isAdminEmail && !isMe ? 'disabled' : ''}>
                             <i data-lucide="sliders"></i> Permissões
                         </button>
                     </td>
                     <td style="text-align:right">
                         ${!(isMe || isAdminEmail) ? `
-                        <button class="icon-btn delete" onclick="deleteUser('${uid}')">
+                        <button class="icon-btn delete" onclick="deleteUser(${jsArg(uid)})">
                             <i data-lucide="user-minus"></i>
                         </button>` : '<span style="font-size:11px;color:var(--text-secondary)">Protegido</span>'}
                     </td>
@@ -3327,6 +3448,7 @@ function renderUsers() {
 }
 
 function changeUserRole(uid, newRole) {
+    if (!requirePermission('isAdmin')) return;
     if (confirm(`Mudar papel deste usuário para ${newRole}?`)) {
         db.ref('users/' + uid + '/role').set(newRole).then(() => {
             renderUsers();
@@ -3337,6 +3459,7 @@ function changeUserRole(uid, newRole) {
 }
 
 function deleteUser(uid) {
+    if (!requirePermission('isAdmin')) return;
     if (confirm('REMOVER este usuário do sistema? Ele perderá acesso imediatamente.')) {
         db.ref('users/' + uid).remove().then(() => {
             renderUsers();
@@ -3345,12 +3468,13 @@ function deleteUser(uid) {
 }
 
 function openPermissionsModal(uid) {
+    if (!requirePermission('isAdmin')) return;
     db.ref('users/' + uid).once('value', snap => {
         const u = snap.val();
         if (!u) return;
 
         document.getElementById('permUserId').value = uid;
-        document.getElementById('permUserName').textContent = u.name;
+        document.getElementById('permUserName').textContent = u.name + (u.role === 'pending' ? ' (salvar libera o acesso)' : '');
 
         // Carrega permissões atuais (ou usa os padrões legados)
         const perms = u.permissions || getLegacyPermissions(u.role || 'reader');
@@ -3384,10 +3508,15 @@ document.getElementById('permissionsForm').addEventListener('submit', e => {
         addOccurrences: document.getElementById('perm_addOccurrences').checked
     };
 
-    db.ref('users/' + uid + '/permissions').set(permissions).then(() => {
+    // O papel acompanha as permissões; salvar também libera quem estava pendente
+    const role = permissions.isAdmin ? 'admin'
+        : (permissions.managePersonnel || permissions.manageRoster ? 'operator' : 'reader');
+
+    db.ref('users/' + uid).update({ permissions, role }).then(() => {
         closeModal('permissionsModal');
+        renderUsers();
         alert("Permissões atualizadas com sucesso!");
-    });
+    }).catch(err => alert('Erro ao salvar permissões: ' + err.message));
 });
 
 function openAddUserModal() {
