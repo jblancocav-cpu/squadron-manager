@@ -1,0 +1,40 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "squadron_data": {
+      ".read": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').exists() && root.child('users/' + auth.uid + '/role').val() !== 'pending'))",
+      "personnel": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').val() === 'operator' && !root.child('users/' + auth.uid + '/permissions').exists()) || root.child('users/' + auth.uid + '/permissions/managePersonnel').val() === true || root.child('users/' + auth.uid + '/permissions/deletePersonnel').val() === true || root.child('users/' + auth.uid + '/permissions/manageRoster').val() === true)"
+      },
+      "statusHistory": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').val() === 'operator' && !root.child('users/' + auth.uid + '/permissions').exists()) || root.child('users/' + auth.uid + '/permissions/managePersonnel').val() === true || root.child('users/' + auth.uid + '/permissions/deletePersonnel').val() === true || root.child('users/' + auth.uid + '/permissions/manageRoster').val() === true)"
+      },
+      "missions": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').val() === 'operator' && !root.child('users/' + auth.uid + '/permissions').exists()) || root.child('users/' + auth.uid + '/permissions/manageRoster').val() === true)"
+      },
+      "serviceRosters": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').val() === 'operator' && !root.child('users/' + auth.uid + '/permissions').exists()) || root.child('users/' + auth.uid + '/permissions/manageRoster').val() === true)"
+      },
+      "tasks": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').val() === 'operator' && !root.child('users/' + auth.uid + '/permissions').exists()) || root.child('users/' + auth.uid + '/permissions/manageTasks').val() === true || root.child('users/' + auth.uid + '/permissions/deletePersonnel').val() === true)"
+      },
+      "occurrences": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (root.child('users/' + auth.uid + '/role').val() === 'operator' && !root.child('users/' + auth.uid + '/permissions').exists()) || root.child('users/' + auth.uid + '/permissions/addOccurrences').val() === true || root.child('users/' + auth.uid + '/permissions/deletePersonnel').val() === true)"
+      },
+      "notices": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())))"
+      },
+      "calendarEvents": {
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())))"
+      }
+    },
+    "users": {
+      ".read": "auth != null && (auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists()))",
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && ((auth.token.email === 'jblancocav@gmail.com' || root.child('users/' + auth.uid + '/permissions/isAdmin').val() === true || (root.child('users/' + auth.uid + '/role').val() === 'admin' && !root.child('users/' + auth.uid + '/permissions').exists())) || (auth.uid === $uid && !data.exists() && newData.child('role').val() === 'pending' && !newData.child('permissions').exists()))"
+      }
+    }
+  }
+}

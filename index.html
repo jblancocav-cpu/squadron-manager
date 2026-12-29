@@ -109,6 +109,12 @@
             <p style="margin-top:40px;font-size:11px;color:var(--text-secondary);text-align:center;">Acesso restrito ao pessoal autorizado. © C Ap - 11º RC Mec</p>
         </div>
     </div>
+    <!-- Cadastro aguardando liberação do Admin -->
+    <div id="pendingOverlay" style="position:fixed;top:0;left:0;width:100%;height:100%;background:var(--bg-primary);z-index:15000;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;">
+        <h2 style="color:var(--text-primary);margin-bottom:8px;">Aguardando liberação</h2>
+        <p style="color:var(--text-secondary);max-width:360px;margin-bottom:24px;">Seu cadastro ainda não tem acesso ao sistema. Peça ao Admin para liberar.</p>
+        <button type="button" class="btn btn-outline" onclick="auth.signOut()">Sair</button>
+    </div>
     <div class="app-container">
 
         <!-- Sidebar -->
@@ -284,7 +290,7 @@
                         <div class="search-box" style="flex: 1; max-width: 400px; margin: 0 20px;">
                             <input type="text" id="searchMissions" placeholder="Pesquisar missões por destino, pessoal..." style="padding-left: 14px;">
                         </div>
-                        <button class="btn btn-primary" id="btnNewMission">
+                        <button class="btn btn-primary" id="btnNewMission" data-perm="manageRoster">
                             <i data-lucide="plus"></i> Nova Missão
                         </button>
                     </div>
@@ -296,7 +302,7 @@
                 <div id="tabEscalaServico" class="tab-content" style="display:none;">
                     <div class="section-header-inline">
                         <h2 class="section-title"><i data-lucide="calendar-check"></i> Registro de Serviço</h2>
-                        <button class="btn btn-primary btn-sm" id="btnNewServiceRoster">
+                        <button class="btn btn-primary btn-sm" id="btnNewServiceRoster" data-perm="manageRoster">
                             <i data-lucide="plus"></i> Novo Serviço
                         </button>
                     </div>
@@ -326,19 +332,19 @@
                     </select>
                     <div style="display:flex;gap:10px;">
                         <input type="file" id="importJson" accept=".json" style="display:none">
-                        <button class="btn btn-outline" id="btnImportJson">
+                        <button class="btn btn-outline" id="btnImportJson" data-perm="isAdmin">
                             <i data-lucide="upload"></i> Importar
                         </button>
-                        <button class="btn btn-outline" id="btnExportJson">
+                        <button class="btn btn-outline" id="btnExportJson" data-perm="isAdmin">
                             <i data-lucide="download"></i> Exportar JSON
                         </button>
                         <button class="btn btn-outline" id="btnExportPersonnelPDF">
                             <i data-lucide="printer"></i> PDF
                         </button>
-                        <button class="btn btn-primary" id="btnAddPersonnel">
+                        <button class="btn btn-primary" id="btnAddPersonnel" data-perm="managePersonnel">
                             <i data-lucide="user-plus"></i> Adicionar Militar
                         </button>
-                        <button class="btn btn-outline" onclick="emergencyWipeMissions()" title="Limpar erros de status e missões antigas" style="color:#ef4444; border-color:#ef444420">
+                        <button class="btn btn-outline" data-perm="isAdmin" onclick="emergencyWipeMissions()" title="Limpar erros de status e missões antigas" style="color:#ef4444; border-color:#ef444420">
                             <i data-lucide="refresh-cw"></i> Limpeza
                         </button>
                     </div>
@@ -368,7 +374,7 @@
                             <option value="all">Todos os Militares</option>
                         </select>
                     </div>
-                    <button class="btn btn-primary" id="btnAddTask">
+                    <button class="btn btn-primary" id="btnAddTask" data-perm="manageTasks">
                         <i data-lucide="plus"></i> Nova Tarefa
                     </button>
                 </div>
